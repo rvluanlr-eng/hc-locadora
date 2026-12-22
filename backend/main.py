@@ -11,7 +11,7 @@ import jwt
 from fastapi import FastAPI, Depends, HTTPException, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, String, Integer, Text, Date, DateTime, ForeignKey, select, func, Boolean, UniqueConstraint, inspect
+from sqlalchemy import create_engine, String, Integer, Text, Date, DateTime, ForeignKey, select, func, Boolean, UniqueConstraint, inspect, JSON
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session, sessionmaker
 from sqlalchemy.exc import IntegrityError
 from fastapi.responses import JSONResponse
@@ -42,6 +42,12 @@ class AdminAccess(Base):
  name:Mapped[str]=mapped_column(String(160),default='')
  active:Mapped[bool]=mapped_column(Boolean,default=True)
  session_version:Mapped[int]=mapped_column(Integer,default=0)
+# Existing users without a role row retain administrator access.
+class UserRole(Base):
+ __tablename__='hc_user_roles'
+ admin_id:Mapped[str]=mapped_column(ForeignKey('hc_admin.id'),primary_key=True)
+ role:Mapped[str]=mapped_column(String(20))
+ permissions:Mapped[list[str]]=mapped_column(JSON,default=list)
 class Moto(Base):
  __tablename__='hc_motos'
  id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
@@ -157,9 +163,18 @@ def admin_access(s,u):
 def admin_active(s,u):
  a=admin_access(s,u)
  return a is None or a.active
+PERMISSIONS=('dashboard','simulator','fleet','customers','contracts','maintenance','finance')
+Permission=Literal['dashboard','simulator','fleet','customers','contracts','maintenance','finance']
+def role_info(s,u):
+ r=s.get(UserRole,u.id,populate_existing=True)
+ if r is None or r.role=='admin':return 'admin',list(PERMISSIONS)
+ return 'staff',[p for p in PERMISSIONS if p in (r.permissions or [])]
+def allowed(s,u,*permissions):
+ role,granted=role_info(s,u)
+ return role=='admin' or bool(set(permissions)&set(granted))
 def admin_view(s,u,current_id):
- a=admin_access(s,u)
- return {'id':u.id,'name':a.name if a else '', 'email':u.email,'role':'admin','active':a.active if a else True,'is_current':u.id==current_id}
+ a=admin_access(s,u);role,permissions=role_info(s,u)
+ return {'id':u.id,'name':a.name if a else '', 'email':u.email,'role':role,'permissions':permissions,'active':a.active if a else True,'is_current':u.id==current_id}
 def actor(authorization:str|None=Header(None),s:Session=Depends(db)):
  if not authorization or not authorization.startswith('Bearer '):fail(401,'Sessão ausente.')
  try:
@@ -170,6 +185,12 @@ def actor(authorization:str|None=Header(None),s:Session=Depends(db)):
   if (access and not access.active) or data.get('ver',0)!=(access.session_version if access else 0):fail(401,'Sessão inválida ou encerrada. Entre novamente.')
   return u
  except jwt.PyJWTError:fail(401,'Sessão expirada ou inválida.')
+def requires(*permissions):
+ def check(u:Admin=Depends(actor),s:Session=Depends(db)):
+  if not allowed(s,u,*permissions):fail(403,'Você não tem permissão para acessar este módulo.')
+  return u
+ return check
+admin_only=requires()
 class Login(BaseModel):
  email:str=Field(max_length=254);password:str=Field(max_length=300)
 @app.get('/health')
@@ -199,7 +220,15 @@ def me(u:Admin=Depends(actor),s:Session=Depends(db)):
 
 # User management is available to authenticated administrators only.
 # Mutating operations require the current administrator's own password.
-class NewAdmin(BaseModel):
+class RoleFields(BaseModel):
+ role:Literal['admin','staff']='admin'
+ permissions:list[Permission]=Field(default_factory=list,max_length=len(PERMISSIONS))
+def normalized_permissions(b):
+ if b.role=='admin':return list(PERMISSIONS)
+ selected=[p for p in PERMISSIONS if p in b.permissions]
+ if not selected:fail(422,'Selecione ao menos um módulo para o funcionário.')
+ return selected
+class NewAdmin(RoleFields):
  name:str=Field(min_length=2,max_length=160)
  email:str=Field(min_length=3,max_length=254)
  password:str=Field(min_length=12,max_length=300)
@@ -210,12 +239,16 @@ class AdminPassword(BaseModel):
 class AdminStatus(BaseModel):
  active:bool
  current_password:str=Field(min_length=1,max_length=300)
+class AdminRoleEdit(RoleFields):
+ role:Literal['admin','staff']
+ current_password:str=Field(min_length=1,max_length=300)
 def admin_change_authorized(s,u,password):
  # Serialize account management changes, including mutual blocking attempts.
  rows=s.scalars(select(Admin).order_by(Admin.id).with_for_update().execution_options(populate_existing=True)).all()
  accounts={a.id:a for a in rows}
  current=accounts.get(u.id)
  if not current or not admin_active(s,current):fail(401,'Sua sessão foi encerrada.')
+ if not allowed(s,current):fail(403,'Somente administradores podem gerenciar usuários.')
  if not pw_verify(password,current.password_hash):fail(403,'Sua senha atual está incorreta.')
  return accounts
 def ensure_admin_access(s,u):
@@ -224,21 +257,23 @@ def ensure_admin_access(s,u):
   a=AdminAccess(admin_id=u.id,name='',active=True,session_version=0);s.add(a)
  return a
 @app.get('/admin/users')
-def list_admins(u:Admin=Depends(actor),s:Session=Depends(db)):
+def list_admins(u:Admin=Depends(admin_only),s:Session=Depends(db)):
  return [admin_view(s,a,u.id) for a in s.scalars(select(Admin).order_by(Admin.email)).all()]
 @app.post('/admin/users',status_code=201)
-def create_admin(b:NewAdmin,u:Admin=Depends(actor),s:Session=Depends(db)):
+def create_admin(b:NewAdmin,u:Admin=Depends(admin_only),s:Session=Depends(db)):
  admin_change_authorized(s,u,b.current_password)
  name=b.name.strip();email=b.email.strip().lower()
- if len(name)<2:fail(422,'Informe o nome do administrador.')
+ if len(name)<2:fail(422,'Informe o nome do usuário.')
+ permissions=normalized_permissions(b)
  if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email):fail(422,'Informe um e-mail válido.')
  if s.scalar(select(Admin.id).where(Admin.email==email)):fail(409,'Já existe um usuário com este e-mail.')
  a=Admin(email=email,password_hash=pw_hash(b.password));s.add(a);s.flush()
  s.add(AdminAccess(admin_id=a.id,name=name,active=True,session_version=0))
+ s.add(UserRole(admin_id=a.id,role=b.role,permissions=permissions))
  audit(s,u,'admin.created',a.id);s.commit()
  return admin_view(s,a,u.id)
 @app.post('/admin/users/{id}/password')
-def reset_admin_password(id:str,b:AdminPassword,u:Admin=Depends(actor),s:Session=Depends(db)):
+def reset_admin_password(id:str,b:AdminPassword,u:Admin=Depends(admin_only),s:Session=Depends(db)):
  accounts=admin_change_authorized(s,u,b.current_password)
  a=accounts.get(id)
  if not a:fail(404,'Usuário não encontrado.')
@@ -247,7 +282,7 @@ def reset_admin_password(id:str,b:AdminPassword,u:Admin=Depends(actor),s:Session
  audit(s,u,'admin.password_reset',id);s.commit()
  return {'status':'ok','current_session_revoked':id==u.id}
 @app.patch('/admin/users/{id}/status')
-def set_admin_status(id:str,b:AdminStatus,u:Admin=Depends(actor),s:Session=Depends(db)):
+def set_admin_status(id:str,b:AdminStatus,u:Admin=Depends(admin_only),s:Session=Depends(db)):
  accounts=admin_change_authorized(s,u,b.current_password)
  a=accounts.get(id)
  if not a:fail(404,'Usuário não encontrado.')
@@ -257,6 +292,21 @@ def set_admin_status(id:str,b:AdminStatus,u:Admin=Depends(actor),s:Session=Depen
   access.active=b.active;access.session_version+=1
   audit(s,u,'admin.enabled' if b.active else 'admin.disabled',id)
  s.commit()
+ return admin_view(s,a,u.id)
+@app.patch('/admin/users/{id}/permissions')
+def set_user_role(id:str,b:AdminRoleEdit,u:Admin=Depends(admin_only),s:Session=Depends(db)):
+ accounts=admin_change_authorized(s,u,b.current_password)
+ a=accounts.get(id)
+ if not a:fail(404,'Usuário não encontrado.')
+ if id==u.id and b.role!='admin':fail(409,'Você não pode remover seu próprio perfil de administrador.')
+ permissions=normalized_permissions(b)
+ old_role,old_permissions=role_info(s,a)
+ if old_role!=b.role or old_permissions!=permissions:
+  r=s.get(UserRole,a.id,populate_existing=True)
+  if r is None:s.add(UserRole(admin_id=a.id,role=b.role,permissions=permissions))
+  else:r.role=b.role;r.permissions=permissions
+  access=ensure_admin_access(s,a);access.session_version+=1
+  audit(s,u,'admin.permissions_updated',a.id);s.commit()
  return admin_view(s,a,u.id)
 def get(s,cls,id,lock=False):
  q=select(cls).where(cls.id==id)
@@ -295,13 +345,16 @@ def moto_values(b):
  if val['chassis'] and not re.fullmatch(r'[A-Z0-9]{17}',val['chassis']):fail(422,'Chassi deve ter 17 caracteres.')
  return val
 @app.get('/motos')
-def motos(u:Admin=Depends(actor),s:Session=Depends(db)):
+def motos(u:Admin=Depends(requires('fleet')),s:Session=Depends(db)):
  return [{**dump(m),'base_status':m.status,'status':effective(s,m),'can_change_status':not links(s,m.id) and not open_os(s,m.id) and m.status!='transferred'} for m in s.scalars(select(Moto).order_by(Moto.plate))]
+@app.get('/lookups/motos')
+def moto_lookup(u:Admin=Depends(requires('contracts','maintenance')),s:Session=Depends(db)):
+ return [{'id':m.id,'plate':m.plate,'brand':m.brand,'model':m.model,'km':m.km,'status':effective(s,m)} for m in s.scalars(select(Moto).order_by(Moto.plate))]
 @app.post('/motos',status_code=201)
-def new_moto(b:MotoData,u:Admin=Depends(actor),s:Session=Depends(db)):
+def new_moto(b:MotoData,u:Admin=Depends(requires('fleet')),s:Session=Depends(db)):
  m=Moto(**moto_values(b));s.add(m);s.flush();audit(s,u,'moto.created',m.id);s.commit();return dump(m)
 @app.patch('/motos/{id}')
-def edit_moto(id:str,b:MotoData,u:Admin=Depends(actor),s:Session=Depends(db)):
+def edit_moto(id:str,b:MotoData,u:Admin=Depends(requires('fleet')),s:Session=Depends(db)):
  m=get(s,Moto,id,True);v=moto_values(b)
  if m.status=='transferred':fail(409,'Moto transferida: histórico preservado.')
  if links(s,m.id) or open_os(s,m.id):
@@ -319,12 +372,17 @@ def customer_values(b):
  if len(v['cpf'])!=11:fail(422,'Informe o CPF com 11 dígitos.')
  return v
 @app.get('/customers')
-def customers(u:Admin=Depends(actor),s:Session=Depends(db)):return [dump(c) for c in s.scalars(select(Customer).order_by(Customer.name))]
+def customers(u:Admin=Depends(requires('customers')),s:Session=Depends(db)):return [dump(c) for c in s.scalars(select(Customer).order_by(Customer.name))]
+@app.get('/lookups/customers')
+def customer_lookup(u:Admin=Depends(requires('contracts','finance')),s:Session=Depends(db)):
+ q=select(Customer)
+ if not allowed(s,u,'contracts'):q=q.where(Customer.id.in_(select(Contract.customer_id)))
+ return [{'id':c.id,'name':c.name,'role':c.role} for c in s.scalars(q.order_by(Customer.name))]
 @app.post('/customers',status_code=201)
-def new_customer(b:CustomerData,u:Admin=Depends(actor),s:Session=Depends(db)):
+def new_customer(b:CustomerData,u:Admin=Depends(requires('customers')),s:Session=Depends(db)):
  c=Customer(**customer_values(b));s.add(c);s.flush();audit(s,u,'customer.created',c.id);s.commit();return dump(c)
 @app.patch('/customers/{id}')
-def edit_customer(id:str,b:CustomerData,u:Admin=Depends(actor),s:Session=Depends(db)):
+def edit_customer(id:str,b:CustomerData,u:Admin=Depends(requires('customers')),s:Session=Depends(db)):
  c=get(s,Customer,id,True);v=customer_values(b)
  linked=s.scalar(select(Contract.id).where((Contract.customer_id==id)|(Contract.guarantor_id==id)).limit(1))
  if linked and (v['cpf']!=c.cpf or v['role']!=c.role):fail(409,'CPF e papel protegidos por histórico contratual.')
@@ -349,7 +407,7 @@ def sim_values(b):
  except (ValueError,OverflowError):fail(422,'Data final inválida.')
  return {'total_installments_cents':b.count*b.installment_cents,'first_due':b.first_due,'last_due':last,'deposit_cents':b.deposit_cents,'deposit_mode':b.deposit_mode}
 @app.post('/simulate')
-def simulate(b:Simulation,u:Admin=Depends(actor)):return sim_values(b)
+def simulate(b:Simulation,u:Admin=Depends(requires('simulator'))):return sim_values(b)
 def check_parties(s,b):
  c=get(s,Customer,b.customer_id)
  if c.role not in ('client','both'):fail(422,'Selecione um cliente.')
@@ -365,10 +423,13 @@ def deposit_summary(s,id):
 def contract_view(s,c):
  return {**dump(c),**deposit_summary(s,c.id),'total_cents':c.count*c.installment_cents,'last_due':due_date(c.first_due,c.period,c.count-1)}
 @app.get('/contracts')
-def contracts(u:Admin=Depends(actor),s:Session=Depends(db)):
+def contracts(u:Admin=Depends(requires('contracts')),s:Session=Depends(db)):
  return [contract_view(s,c) for c in s.scalars(select(Contract).order_by(Contract.created_at.desc()))]
+@app.get('/lookups/contracts')
+def contract_lookup(u:Admin=Depends(requires('finance')),s:Session=Depends(db)):
+ return [{'id':c.id,'customer_id':c.customer_id} for c in s.scalars(select(Contract))]
 @app.post('/contracts',status_code=201)
-def new_contract(b:ContractData,u:Admin=Depends(actor),s:Session=Depends(db)):
+def new_contract(b:ContractData,u:Admin=Depends(requires('contracts')),s:Session=Depends(db)):
  sim_values(b);check_parties(s,b)
  m=get(s,Moto,b.moto_id,True)
  if effective(s,m)!='available':fail(409,'Moto indisponível para locação.')
@@ -376,14 +437,14 @@ def new_contract(b:ContractData,u:Admin=Depends(actor),s:Session=Depends(db)):
 class DepositIn(BaseModel):
  amount_cents:int=Field(gt=0,le=100000000);reference:str=Field(min_length=1,max_length=160)
 @app.post('/contracts/{id}/deposit/receive')
-def receive_deposit(id:str,b:DepositIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+def receive_deposit(id:str,b:DepositIn,u:Admin=Depends(requires('contracts')),s:Session=Depends(db)):
  c=get(s,Contract,id,True);d=deposit_summary(s,id)
  if c.status not in ('draft','active') or d['received_cents']+b.amount_cents>c.deposit_cents:fail(409,'Recebimento de caução excede o valor contratado ou contrato encerrado.')
  s.add(DepositMovement(contract_id=id,kind='receive',**b.model_dump()));audit(s,u,'deposit.received',id);s.commit();return contract_view(s,c)
 class ActivateIn(BaseModel):
  signed_and_delivered:bool
 @app.post('/contracts/{id}/activate')
-def activate(id:str,b:ActivateIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+def activate(id:str,b:ActivateIn,u:Admin=Depends(requires('contracts')),s:Session=Depends(db)):
  c=get(s,Contract,id,True);m=get(s,Moto,c.moto_id,True)
  if c.status!='draft' or not b.signed_and_delivered:fail(409,'Confirme assinatura do contrato e entrega da moto.')
  if m.status!='available' or links(s,m.id,exclude=c.id) or open_os(s,m.id):fail(409,'Moto indisponível.')
@@ -401,11 +462,11 @@ def installment_views(s,contract_id=None):
   result.append({**dump(i),'paid_cents':paid_cents,'remaining_cents':remaining,'status':'paid' if not remaining else 'overdue' if i.due<today() else 'partial' if paid_cents else 'pending'})
  return result
 @app.get('/installments')
-def installments(contract_id:str|None=None,u:Admin=Depends(actor),s:Session=Depends(db)):return installment_views(s,contract_id)
+def installments(contract_id:str|None=None,u:Admin=Depends(requires('contracts','finance')),s:Session=Depends(db)):return installment_views(s,contract_id)
 class PaymentIn(BaseModel):
  amount_cents:int=Field(gt=0,le=100000000);method:Literal['PIX','Dinheiro','Cartão','Transferência'];reference:str=Field(default='',max_length=160)
 @app.post('/installments/{id}/pay')
-def pay(id:str,b:PaymentIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+def pay(id:str,b:PaymentIn,u:Admin=Depends(requires('finance')),s:Session=Depends(db)):
  i=get(s,Installment,id);c=get(s,Contract,i.contract_id,True);i=get(s,Installment,id,True)
  if c.status!='active':fail(409,'Contrato não está ativo.')
  paid=s.scalar(select(func.coalesce(func.sum(Payment.amount_cents),0)).where(Payment.installment_id==id))
@@ -415,7 +476,7 @@ def pay(id:str,b:PaymentIn,u:Admin=Depends(actor),s:Session=Depends(db)):
 class ApplyIn(BaseModel):
  confirm:bool;reference:str=Field(min_length=1,max_length=160)
 @app.post('/contracts/{id}/deposit/apply')
-def apply_deposit(id:str,b:ApplyIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+def apply_deposit(id:str,b:ApplyIn,u:Admin=Depends(requires('contracts')),s:Session=Depends(db)):
  c=get(s,Contract,id,True)
  if c.status!='active' or c.deposit_mode!='apply' or not b.confirm:fail(409,'Abatimento não previsto ou não confirmado.')
  balance=deposit_summary(s,id)['balance_cents'];initial_balance=balance
@@ -428,7 +489,7 @@ def apply_deposit(id:str,b:ApplyIn,u:Admin=Depends(actor),s:Session=Depends(db))
  if balance==initial_balance:fail(409,'Não há saldo para abatimento.')
  audit(s,u,'deposit.applied',id);s.commit();return contract_view(s,c)
 @app.post('/contracts/{id}/deposit/refund')
-def refund(id:str,b:DepositIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+def refund(id:str,b:DepositIn,u:Admin=Depends(requires('contracts')),s:Session=Depends(db)):
  c=get(s,Contract,id,True)
  if b.amount_cents>deposit_summary(s,id)['balance_cents']:fail(422,'Valor superior ao saldo da caução.')
  if c.status=='active':
@@ -438,7 +499,7 @@ def refund(id:str,b:DepositIn,u:Admin=Depends(actor),s:Session=Depends(db)):
 class CloseIn(BaseModel):
  action:Literal['acquire','return','cancel'];confirmed:bool
 @app.post('/contracts/{id}/close')
-def close(id:str,b:CloseIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+def close(id:str,b:CloseIn,u:Admin=Depends(requires('contracts')),s:Session=Depends(db)):
  c=get(s,Contract,id,True);m=get(s,Moto,c.moto_id,True)
  if not b.confirmed:fail(422,'Confirme a operação.')
  if deposit_summary(s,id)['balance_cents']!=0:fail(409,'Liquide a caução antes de encerrar.')
@@ -451,11 +512,11 @@ def close(id:str,b:CloseIn,u:Admin=Depends(actor),s:Session=Depends(db)):
   c.status='acquired' if b.action=='acquire' else 'returned';m.status='transferred' if b.action=='acquire' else 'available'
  c.closed_at=now();audit(s,u,'contract.'+c.status,id);s.commit();return contract_view(s,c)
 @app.get('/maintenance')
-def maintenance(u:Admin=Depends(actor),s:Session=Depends(db)):return [dump(x) for x in s.scalars(select(Maintenance).order_by(Maintenance.opened_at.desc()))]
+def maintenance(u:Admin=Depends(requires('maintenance')),s:Session=Depends(db)):return [dump(x) for x in s.scalars(select(Maintenance).order_by(Maintenance.opened_at.desc()))]
 class MaintenanceIn(BaseModel):
  moto_id:str;description:str=Field(min_length=3,max_length=1000);km:int=Field(ge=0);cost_cents:int=Field(default=0,ge=0,le=100000000)
 @app.post('/maintenance',status_code=201)
-def open_maintenance(b:MaintenanceIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+def open_maintenance(b:MaintenanceIn,u:Admin=Depends(requires('maintenance')),s:Session=Depends(db)):
  m=get(s,Moto,b.moto_id,True)
  if m.status=='transferred' or open_os(s,m.id):fail(409,'Moto transferida ou com manutenção aberta.')
  if b.km<m.km:fail(422,'Quilometragem inferior à registrada.')
@@ -463,22 +524,27 @@ def open_maintenance(b:MaintenanceIn,u:Admin=Depends(actor),s:Session=Depends(db
 class MaintenanceClose(BaseModel):
  km:int=Field(ge=0);cost_cents:int=Field(ge=0,le=100000000)
 @app.post('/maintenance/{id}/close')
-def close_maintenance(id:str,b:MaintenanceClose,u:Admin=Depends(actor),s:Session=Depends(db)):
+def close_maintenance(id:str,b:MaintenanceClose,u:Admin=Depends(requires('maintenance')),s:Session=Depends(db)):
  o=get(s,Maintenance,id,True);m=get(s,Moto,o.moto_id,True)
  if o.status!='open' or b.km<m.km:fail(409,'Ordem já encerrada ou quilometragem inválida.')
  o.status='closed';o.closed_at=now();o.km=b.km;o.cost_cents=b.cost_cents;m.km=b.km
  if m.status=='maintenance':m.status='available'
  audit(s,u,'maintenance.closed',id);s.commit();return dump(o)
-@app.get('/dashboard')
-def dashboard(u:Admin=Depends(actor),s:Session=Depends(db)):
- statuses={}
- for m in s.scalars(select(Moto)):
-  status=effective(s,m);statuses[status]=statuses.get(status,0)+1
+def finance_totals(s):
  ins=installment_views(s)
- return {'fleet':statuses,'active_contracts':s.scalar(select(func.count(Contract.id)).where(Contract.status=='active')),
- 'receipts_cents':s.scalar(select(func.coalesce(func.sum(Payment.amount_cents),0)).where(Payment.method!='Caução')),
+ return {'receipts_cents':s.scalar(select(func.coalesce(func.sum(Payment.amount_cents),0)).where(Payment.method!='Caução')),
  'overdue_cents':sum(i['remaining_cents'] for i in ins if i['status']=='overdue'),
  'overdue_count':sum(i['status']=='overdue' for i in ins),'pending_cents':sum(i['remaining_cents'] for i in ins),
  'deposit_balance_cents':sum(deposit_summary(s,c.id)['balance_cents'] for c in s.scalars(select(Contract))),
- 'deposit_applied_cents':s.scalar(select(func.coalesce(func.sum(DepositMovement.amount_cents),0)).where(DepositMovement.kind=='apply')),
+ 'deposit_applied_cents':s.scalar(select(func.coalesce(func.sum(DepositMovement.amount_cents),0)).where(DepositMovement.kind=='apply'))}
+@app.get('/finance/summary')
+def finance_summary(u:Admin=Depends(requires('finance')),s:Session=Depends(db)):
+ return finance_totals(s)
+@app.get('/dashboard')
+def dashboard(u:Admin=Depends(requires('dashboard')),s:Session=Depends(db)):
+ statuses={}
+ for m in s.scalars(select(Moto)):
+  status=effective(s,m);statuses[status]=statuses.get(status,0)+1
+ return {'fleet':statuses,'active_contracts':s.scalar(select(func.count(Contract.id)).where(Contract.status=='active')),
+ **finance_totals(s),
  'maintenance_cost_cents':s.scalar(select(func.coalesce(func.sum(Maintenance.cost_cents),0)).where(Maintenance.status=='closed'))}
