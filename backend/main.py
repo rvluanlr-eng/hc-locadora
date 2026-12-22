@@ -1,0 +1,402 @@
+"""HC Locadora — primeira etapa independente do CANOG."""
+from __future__ import annotations
+import os, re, calendar, uuid, hashlib, hmac, secrets, time
+from collections import defaultdict, deque
+from threading import Lock
+from datetime import date, datetime, timedelta, timezone
+from typing import Literal
+from contextlib import asynccontextmanager
+from zoneinfo import ZoneInfo
+import jwt
+from fastapi import FastAPI, Depends, HTTPException, Header, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlalchemy import create_engine, String, Integer, Text, Date, DateTime, ForeignKey, select, func, Boolean, UniqueConstraint, inspect
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session, sessionmaker
+from sqlalchemy.exc import IntegrityError
+from fastapi.responses import JSONResponse
+
+DB_URL=os.getenv('DATABASE_URL','sqlite:///./hc_locadora_dev.db')
+if DB_URL.startswith('postgres://'):DB_URL='postgresql+psycopg://'+DB_URL[11:]
+elif DB_URL.startswith('postgresql://'):DB_URL='postgresql+psycopg://'+DB_URL[13:]
+SECRET=os.getenv('JWT_SECRET','')
+PRODUCTION=os.getenv('APP_ENV','development').lower()=='production'
+ORIGINS=[v.strip() for v in os.getenv('CORS_ORIGINS','http://localhost:5173,http://127.0.0.1:5173').split(',') if v.strip()]
+engine=create_engine(DB_URL,connect_args={'check_same_thread':False} if DB_URL.startswith('sqlite') else {},pool_pre_ping=True)
+SessionLocal=sessionmaker(bind=engine,expire_on_commit=False)
+TZ=ZoneInfo('America/Sao_Paulo')
+def today():return datetime.now(TZ).date()
+def now():return datetime.now(timezone.utc)
+def uid():return str(uuid.uuid4())
+def fail(code,message):raise HTTPException(code,message)
+class Base(DeclarativeBase):pass
+class Admin(Base):
+ __tablename__='hc_admin'
+ id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+ email:Mapped[str]=mapped_column(String(254),unique=True)
+ password_hash:Mapped[str]=mapped_column(String(250))
+class Moto(Base):
+ __tablename__='hc_motos'
+ id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+ plate:Mapped[str]=mapped_column(String(7),unique=True)
+ brand:Mapped[str]=mapped_column(String(80))
+ model:Mapped[str]=mapped_column(String(120))
+ year:Mapped[int]=mapped_column(Integer)
+ color:Mapped[str]=mapped_column(String(60),default='')
+ renavam:Mapped[str|None]=mapped_column(String(11),unique=True,nullable=True)
+ chassis:Mapped[str|None]=mapped_column(String(17),unique=True,nullable=True)
+ km:Mapped[int]=mapped_column(Integer,default=0)
+ cost_cents:Mapped[int]=mapped_column(Integer,default=0)
+ status:Mapped[str]=mapped_column(String(20),default='available')
+ notes:Mapped[str]=mapped_column(Text,default='')
+class Customer(Base):
+ __tablename__='hc_customers'
+ id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+ name:Mapped[str]=mapped_column(String(160))
+ cpf:Mapped[str]=mapped_column(String(11),unique=True)
+ phone:Mapped[str]=mapped_column(String(30),default='')
+ email:Mapped[str]=mapped_column(String(254),default='')
+ address:Mapped[str]=mapped_column(String(400),default='')
+ cnh:Mapped[str]=mapped_column(String(40),default='')
+ cnh_expiry:Mapped[date|None]=mapped_column(Date,nullable=True)
+ role:Mapped[str]=mapped_column(String(20),default='client')
+class Contract(Base):
+ __tablename__='hc_contracts'
+ id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+ moto_id:Mapped[str]=mapped_column(ForeignKey('hc_motos.id'),index=True)
+ customer_id:Mapped[str]=mapped_column(ForeignKey('hc_customers.id'),index=True)
+ guarantor_id:Mapped[str|None]=mapped_column(ForeignKey('hc_customers.id'),nullable=True)
+ status:Mapped[str]=mapped_column(String(20),default='draft',index=True)
+ period:Mapped[str]=mapped_column(String(20))
+ count:Mapped[int]=mapped_column(Integer)
+ installment_cents:Mapped[int]=mapped_column(Integer)
+ first_due:Mapped[date]=mapped_column(Date)
+ deposit_cents:Mapped[int]=mapped_column(Integer)
+ deposit_mode:Mapped[str]=mapped_column(String(20))
+ created_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
+ activated_at:Mapped[datetime|None]=mapped_column(DateTime(timezone=True),nullable=True)
+ closed_at:Mapped[datetime|None]=mapped_column(DateTime(timezone=True),nullable=True)
+ note:Mapped[str]=mapped_column(Text,default='')
+class Installment(Base):
+ __tablename__='hc_installments'
+ __table_args__=(UniqueConstraint('contract_id','number'),)
+ id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+ contract_id:Mapped[str]=mapped_column(ForeignKey('hc_contracts.id'),index=True)
+ number:Mapped[int]=mapped_column(Integer)
+ due:Mapped[date]=mapped_column(Date,index=True)
+ amount_cents:Mapped[int]=mapped_column(Integer)
+class Payment(Base):
+ __tablename__='hc_payments'
+ id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+ installment_id:Mapped[str]=mapped_column(ForeignKey('hc_installments.id'),index=True)
+ amount_cents:Mapped[int]=mapped_column(Integer)
+ method:Mapped[str]=mapped_column(String(20))
+ created_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
+ reference:Mapped[str]=mapped_column(String(160),default='')
+class DepositMovement(Base):
+ __tablename__='hc_deposit_movements'
+ id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+ contract_id:Mapped[str]=mapped_column(ForeignKey('hc_contracts.id'),index=True)
+ kind:Mapped[str]=mapped_column(String(20))
+ amount_cents:Mapped[int]=mapped_column(Integer)
+ created_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
+ reference:Mapped[str]=mapped_column(String(160),default='')
+class Maintenance(Base):
+ __tablename__='hc_maintenance'
+ id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+ moto_id:Mapped[str]=mapped_column(ForeignKey('hc_motos.id'),index=True)
+ description:Mapped[str]=mapped_column(Text)
+ km:Mapped[int]=mapped_column(Integer)
+ cost_cents:Mapped[int]=mapped_column(Integer,default=0)
+ status:Mapped[str]=mapped_column(String(20),default='open')
+ opened_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
+ closed_at:Mapped[datetime|None]=mapped_column(DateTime(timezone=True),nullable=True)
+class Audit(Base):
+ __tablename__='hc_audit'
+ id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+ actor_id:Mapped[str]=mapped_column(String(36))
+ action:Mapped[str]=mapped_column(String(50))
+ target:Mapped[str]=mapped_column(String(36))
+ at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
+def audit(s,u,action,target):s.add(Audit(actor_id=u.id,action=action,target=target))
+def pw_hash(p):
+ salt=secrets.token_hex(16);return salt+':'+hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(salt),310000).hex()
+def pw_verify(p,h):
+ try:
+  salt,d=h.split(':');return hmac.compare_digest(d,hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(salt),310000).hex())
+ except ValueError:return False
+
+@asynccontextmanager
+async def lifespan(app):
+ if len(SECRET)<32:raise RuntimeError('Configure JWT_SECRET com pelo menos 32 caracteres.')
+ if PRODUCTION and (not DB_URL.startswith('postgresql') or '*' in ORIGINS or not ORIGINS):raise RuntimeError('Produção exige PostgreSQL exclusivo e CORS explícito.')
+ if {'devices','tenants','contracts'}.issubset(set(inspect(engine).get_table_names())):raise RuntimeError('Banco CANOG detectado: crie um banco exclusivo para HC Locadora.')
+ Base.metadata.create_all(engine)
+ with SessionLocal() as s:
+  if not s.scalar(select(Admin.id).limit(1)):
+   email=os.getenv('ADMIN_EMAIL','').strip().lower();pw=os.getenv('ADMIN_PASSWORD','')
+   if not email or '@' not in email or len(pw)<12:raise RuntimeError('Configure ADMIN_EMAIL e ADMIN_PASSWORD (mínimo 12 caracteres).')
+   s.add(Admin(email=email,password_hash=pw_hash(pw)));s.commit()
+ yield
+
+app=FastAPI(title='HC Locadora API',version='0.1.0',lifespan=lifespan)
+app.add_middleware(CORSMiddleware,allow_origins=ORIGINS,allow_methods=['GET','POST','PATCH'],allow_headers=['Authorization','Content-Type'])
+@app.exception_handler(IntegrityError)
+async def conflict(request:Request,exc:IntegrityError):return JSONResponse(status_code=409,content={'detail':'Registro duplicado ou conflito de cadastro.'})
+def db():
+ with SessionLocal() as s:yield s
+def actor(authorization:str|None=Header(None),s:Session=Depends(db)):
+ if not authorization or not authorization.startswith('Bearer '):fail(401,'Sessão ausente.')
+ try:
+  data=jwt.decode(authorization[7:],SECRET,algorithms=['HS256'],audience='hc-locadora',options={'require':['exp','sub','aud']})
+  u=s.get(Admin,data['sub'])
+  if not u:fail(401,'Sessão inválida.')
+  return u
+ except jwt.PyJWTError:fail(401,'Sessão expirada ou inválida.')
+class Login(BaseModel):
+ email:str=Field(max_length=254);password:str=Field(max_length=300)
+@app.get('/health')
+def health():return {'status':'ok','system':'HC Locadora'}
+# Limite local de tentativas. Em várias réplicas, adicionar controle compartilhado.
+_attempts=defaultdict(deque);_attempt_lock=Lock()
+@app.post('/auth/login')
+def login(b:Login,request:Request,s:Session=Depends(db)):
+ key=request.client.host if request.client else 'local';t=time.monotonic()
+ with _attempt_lock:
+  for old in list(_attempts):
+   if not _attempts[old] or t-_attempts[old][-1]>600:del _attempts[old]
+  if key not in _attempts and len(_attempts)>=2048:fail(429,'Muitas tentativas. Tente novamente em alguns minutos.')
+  q=_attempts[key]
+  while q and t-q[0]>600:q.popleft()
+  if len(q)>=10:fail(429,'Muitas tentativas. Aguarde antes de tentar novamente.')
+  q.append(t)
+ u=s.scalar(select(Admin).where(Admin.email==b.email.strip().lower()))
+ if not u or not pw_verify(b.password,u.password_hash):fail(401,'E-mail ou senha incorretos.')
+ with _attempt_lock:_attempts.pop(key,None)
+ return {'access_token':jwt.encode({'sub':u.id,'aud':'hc-locadora','exp':now()+timedelta(hours=8)},SECRET,algorithm='HS256')}
+@app.get('/auth/me')
+def me(u:Admin=Depends(actor)):return {'email':u.email,'role':'admin'}
+def get(s,cls,id,lock=False):
+ q=select(cls).where(cls.id==id)
+ if lock:q=q.with_for_update()
+ v=s.scalar(q)
+ if not v:fail(404,'Registro não encontrado.')
+ return v
+def dump(v):return {c.name:getattr(v,c.name) for c in v.__table__.columns}
+def links(s,moto_id,exclude=None):
+ q=select(Contract).where(Contract.moto_id==moto_id,Contract.status.in_(['draft','active']))
+ if exclude:q=q.where(Contract.id!=exclude)
+ return s.scalars(q).all()
+def open_os(s,moto_id):
+ return bool(s.scalar(select(Maintenance.id).where(Maintenance.moto_id==moto_id,Maintenance.status=='open').limit(1)))
+def effective(s,m):
+ if open_os(s,m.id):return 'maintenance'
+ cs=links(s,m.id)
+ if any(c.status=='active' for c in cs):return 'rented'
+ if cs:return 'reserved'
+ return m.status
+MANUAL=('available','maintenance','inactive','sinistrada')
+class MotoData(BaseModel):
+ plate:str=Field(min_length=7,max_length=9)
+ brand:str=Field(min_length=1,max_length=80);model:str=Field(min_length=1,max_length=120)
+ year:int=Field(ge=1900,le=2100);color:str=Field(default='',max_length=60)
+ renavam:str|None=Field(default=None,max_length=20);chassis:str|None=Field(default=None,max_length=30)
+ km:int=Field(default=0,ge=0);cost_cents:int=Field(default=0,ge=0,le=100000000)
+ status:Literal['available','maintenance','inactive','sinistrada']='available'
+ notes:str=Field(default='',max_length=1000)
+def moto_values(b):
+ val=b.model_dump();val['plate']=re.sub(r'[^A-Z0-9]','',val['plate'].upper())
+ if not re.fullmatch(r'[A-Z]{3}[0-9][A-Z0-9][0-9]{2}',val['plate']):fail(422,'Informe uma placa válida (7 caracteres).')
+ val['renavam']=re.sub(r'\D','',val['renavam'] or '') or None
+ val['chassis']=re.sub(r'\s','',val['chassis'] or '').upper() or None
+ if val['renavam'] and len(val['renavam'])!=11:fail(422,'Renavam deve ter 11 dígitos.')
+ if val['chassis'] and not re.fullmatch(r'[A-Z0-9]{17}',val['chassis']):fail(422,'Chassi deve ter 17 caracteres.')
+ return val
+@app.get('/motos')
+def motos(u:Admin=Depends(actor),s:Session=Depends(db)):
+ return [{**dump(m),'base_status':m.status,'status':effective(s,m),'can_change_status':not links(s,m.id) and not open_os(s,m.id) and m.status!='transferred'} for m in s.scalars(select(Moto).order_by(Moto.plate))]
+@app.post('/motos',status_code=201)
+def new_moto(b:MotoData,u:Admin=Depends(actor),s:Session=Depends(db)):
+ m=Moto(**moto_values(b));s.add(m);s.flush();audit(s,u,'moto.created',m.id);s.commit();return dump(m)
+@app.patch('/motos/{id}')
+def edit_moto(id:str,b:MotoData,u:Admin=Depends(actor),s:Session=Depends(db)):
+ m=get(s,Moto,id,True);v=moto_values(b)
+ if m.status=='transferred':fail(409,'Moto transferida: histórico preservado.')
+ if links(s,m.id) or open_os(s,m.id):
+  if v['status']!=m.status or v['plate']!=m.plate or v['renavam']!=m.renavam or v['chassis']!=m.chassis:fail(409,'Identificação e situação protegidas durante vínculo.')
+ if v['km']<m.km:fail(422,'Quilometragem não pode diminuir.')
+ for k,val in v.items():setattr(m,k,val)
+ audit(s,u,'moto.updated',id);s.commit();return dump(m)
+class CustomerData(BaseModel):
+ name:str=Field(min_length=2,max_length=160);cpf:str=Field(min_length=11,max_length=18)
+ phone:str=Field(default='',max_length=30);email:str=Field(default='',max_length=254)
+ address:str=Field(default='',max_length=400);cnh:str=Field(default='',max_length=40)
+ cnh_expiry:date|None=None;role:Literal['client','guarantor','both']='client'
+def customer_values(b):
+ v=b.model_dump();v['cpf']=re.sub(r'\D','',v['cpf'])
+ if len(v['cpf'])!=11:fail(422,'Informe o CPF com 11 dígitos.')
+ return v
+@app.get('/customers')
+def customers(u:Admin=Depends(actor),s:Session=Depends(db)):return [dump(c) for c in s.scalars(select(Customer).order_by(Customer.name))]
+@app.post('/customers',status_code=201)
+def new_customer(b:CustomerData,u:Admin=Depends(actor),s:Session=Depends(db)):
+ c=Customer(**customer_values(b));s.add(c);s.flush();audit(s,u,'customer.created',c.id);s.commit();return dump(c)
+@app.patch('/customers/{id}')
+def edit_customer(id:str,b:CustomerData,u:Admin=Depends(actor),s:Session=Depends(db)):
+ c=get(s,Customer,id,True);v=customer_values(b)
+ linked=s.scalar(select(Contract.id).where((Contract.customer_id==id)|(Contract.guarantor_id==id)).limit(1))
+ if linked and (v['cpf']!=c.cpf or v['role']!=c.role):fail(409,'CPF e papel protegidos por histórico contratual.')
+ for k,val in v.items():setattr(c,k,val)
+ audit(s,u,'customer.updated',id);s.commit();return dump(c)
+Period=Literal['daily','weekly','fortnightly','monthly']
+def due_date(first:date,period:str,index:int):
+ if period!='monthly':return first+timedelta(days={'daily':1,'weekly':7,'fortnightly':15}[period]*index)
+ y,m=divmod(first.year*12+first.month-1+index,12)
+ return date(y,m+1,min(first.day,calendar.monthrange(y,m+1)[1]))
+class ContractData(BaseModel):
+ customer_id:str;guarantor_id:str|None=None;moto_id:str
+ period:Period;count:int=Field(ge=1,le=1095);installment_cents:int=Field(gt=0,le=100000000)
+ first_due:date;deposit_cents:int=Field(gt=0,le=100000000)
+ deposit_mode:Literal['refund','apply'];note:str=Field(default='',max_length=1000)
+class Simulation(BaseModel):
+ period:Period;count:int=Field(ge=1,le=1095);installment_cents:int=Field(gt=0,le=100000000)
+ first_due:date;deposit_cents:int=Field(gt=0,le=100000000);deposit_mode:Literal['refund','apply']
+def sim_values(b):
+ if b.count>{'daily':1095,'weekly':260,'fortnightly':120,'monthly':60}[b.period]:fail(422,'Quantidade de parcelas acima do limite para a periodicidade.')
+ try:last=due_date(b.first_due,b.period,b.count-1)
+ except (ValueError,OverflowError):fail(422,'Data final inválida.')
+ return {'total_installments_cents':b.count*b.installment_cents,'first_due':b.first_due,'last_due':last,'deposit_cents':b.deposit_cents,'deposit_mode':b.deposit_mode}
+@app.post('/simulate')
+def simulate(b:Simulation,u:Admin=Depends(actor)):return sim_values(b)
+def check_parties(s,b):
+ c=get(s,Customer,b.customer_id)
+ if c.role not in ('client','both'):fail(422,'Selecione um cliente.')
+ if b.guarantor_id:
+  g=get(s,Customer,b.guarantor_id)
+  if g.id==c.id or g.role not in ('guarantor','both'):fail(422,'Selecione um fiador distinto.')
+def deposit_summary(s,id):
+ items=s.scalars(select(DepositMovement).where(DepositMovement.contract_id==id)).all()
+ received=sum(x.amount_cents for x in items if x.kind=='receive')
+ applied=sum(x.amount_cents for x in items if x.kind=='apply')
+ refunded=sum(x.amount_cents for x in items if x.kind=='refund')
+ return {'received_cents':received,'applied_cents':applied,'refunded_cents':refunded,'balance_cents':received-applied-refunded}
+def contract_view(s,c):
+ return {**dump(c),**deposit_summary(s,c.id),'total_cents':c.count*c.installment_cents,'last_due':due_date(c.first_due,c.period,c.count-1)}
+@app.get('/contracts')
+def contracts(u:Admin=Depends(actor),s:Session=Depends(db)):
+ return [contract_view(s,c) for c in s.scalars(select(Contract).order_by(Contract.created_at.desc()))]
+@app.post('/contracts',status_code=201)
+def new_contract(b:ContractData,u:Admin=Depends(actor),s:Session=Depends(db)):
+ sim_values(b);check_parties(s,b)
+ m=get(s,Moto,b.moto_id,True)
+ if effective(s,m)!='available':fail(409,'Moto indisponível para locação.')
+ c=Contract(**b.model_dump());s.add(c);s.flush();audit(s,u,'contract.created',c.id);s.commit();return contract_view(s,c)
+class DepositIn(BaseModel):
+ amount_cents:int=Field(gt=0,le=100000000);reference:str=Field(min_length=1,max_length=160)
+@app.post('/contracts/{id}/deposit/receive')
+def receive_deposit(id:str,b:DepositIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+ c=get(s,Contract,id,True);d=deposit_summary(s,id)
+ if c.status not in ('draft','active') or d['received_cents']+b.amount_cents>c.deposit_cents:fail(409,'Recebimento de caução excede o valor contratado ou contrato encerrado.')
+ s.add(DepositMovement(contract_id=id,kind='receive',**b.model_dump()));audit(s,u,'deposit.received',id);s.commit();return contract_view(s,c)
+class ActivateIn(BaseModel):
+ signed_and_delivered:bool
+@app.post('/contracts/{id}/activate')
+def activate(id:str,b:ActivateIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+ c=get(s,Contract,id,True);m=get(s,Moto,c.moto_id,True)
+ if c.status!='draft' or not b.signed_and_delivered:fail(409,'Confirme assinatura do contrato e entrega da moto.')
+ if m.status!='available' or links(s,m.id,exclude=c.id) or open_os(s,m.id):fail(409,'Moto indisponível.')
+ if deposit_summary(s,id)['balance_cents']!=c.deposit_cents:fail(409,'Registre a caução integral antes de ativar.')
+ for i in range(c.count):
+  s.add(Installment(contract_id=c.id,number=i+1,due=due_date(c.first_due,c.period,i),amount_cents=c.installment_cents))
+ c.status='active';c.activated_at=now();audit(s,u,'contract.activated',id);s.commit();return contract_view(s,c)
+def installment_views(s,contract_id=None):
+ q=select(Installment)
+ if contract_id:q=q.where(Installment.contract_id==contract_id)
+ result=[]
+ paid={id:amount for id,amount in s.execute(select(Payment.installment_id,func.sum(Payment.amount_cents)).group_by(Payment.installment_id))}
+ for i in s.scalars(q.order_by(Installment.due,Installment.number)):
+  paid_cents=int(paid.get(i.id,0));remaining=max(0,i.amount_cents-paid_cents)
+  result.append({**dump(i),'paid_cents':paid_cents,'remaining_cents':remaining,'status':'paid' if not remaining else 'overdue' if i.due<today() else 'partial' if paid_cents else 'pending'})
+ return result
+@app.get('/installments')
+def installments(contract_id:str|None=None,u:Admin=Depends(actor),s:Session=Depends(db)):return installment_views(s,contract_id)
+class PaymentIn(BaseModel):
+ amount_cents:int=Field(gt=0,le=100000000);method:Literal['PIX','Dinheiro','Cartão','Transferência'];reference:str=Field(default='',max_length=160)
+@app.post('/installments/{id}/pay')
+def pay(id:str,b:PaymentIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+ i=get(s,Installment,id);c=get(s,Contract,i.contract_id,True);i=get(s,Installment,id,True)
+ if c.status!='active':fail(409,'Contrato não está ativo.')
+ paid=s.scalar(select(func.coalesce(func.sum(Payment.amount_cents),0)).where(Payment.installment_id==id))
+ if b.amount_cents>i.amount_cents-paid:fail(422,'Valor superior ao saldo da parcela.')
+ s.add(Payment(installment_id=id,**b.model_dump()));audit(s,u,'installment.payment',id);s.commit()
+ return next(x for x in installment_views(s,c.id) if x['id']==id)
+class ApplyIn(BaseModel):
+ confirm:bool;reference:str=Field(min_length=1,max_length=160)
+@app.post('/contracts/{id}/deposit/apply')
+def apply_deposit(id:str,b:ApplyIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+ c=get(s,Contract,id,True)
+ if c.status!='active' or c.deposit_mode!='apply' or not b.confirm:fail(409,'Abatimento não previsto ou não confirmado.')
+ balance=deposit_summary(s,id)['balance_cents'];initial_balance=balance
+ for i in sorted(installment_views(s,id),key=lambda x:x['number'],reverse=True):
+  part=min(balance,i['remaining_cents'])
+  if part:
+   s.add(Payment(installment_id=i['id'],amount_cents=part,method='Caução',reference=b.reference))
+   s.add(DepositMovement(contract_id=id,kind='apply',amount_cents=part,reference=b.reference))
+   balance-=part
+ if balance==initial_balance:fail(409,'Não há saldo para abatimento.')
+ audit(s,u,'deposit.applied',id);s.commit();return contract_view(s,c)
+@app.post('/contracts/{id}/deposit/refund')
+def refund(id:str,b:DepositIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+ c=get(s,Contract,id,True)
+ if b.amount_cents>deposit_summary(s,id)['balance_cents']:fail(422,'Valor superior ao saldo da caução.')
+ if c.status=='active':
+  if any(x['remaining_cents'] for x in installment_views(s,id)):fail(409,'Quite as parcelas antes de devolver a caução.')
+ elif c.status!='draft':fail(409,'Contrato já encerrado.')
+ s.add(DepositMovement(contract_id=id,kind='refund',**b.model_dump()));audit(s,u,'deposit.refunded',id);s.commit();return contract_view(s,c)
+class CloseIn(BaseModel):
+ action:Literal['acquire','return','cancel'];confirmed:bool
+@app.post('/contracts/{id}/close')
+def close(id:str,b:CloseIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+ c=get(s,Contract,id,True);m=get(s,Moto,c.moto_id,True)
+ if not b.confirmed:fail(422,'Confirme a operação.')
+ if deposit_summary(s,id)['balance_cents']!=0:fail(409,'Liquide a caução antes de encerrar.')
+ if b.action=='cancel':
+  if c.status!='draft':fail(409,'Somente rascunhos podem ser cancelados nesta etapa.')
+  c.status='cancelled'
+ else:
+  if c.status!='active' or any(x['remaining_cents'] for x in installment_views(s,id)):fail(409,'Quite as parcelas antes de encerrar. A devolução antecipada será tratada em etapa própria.')
+  if b.action=='acquire' and open_os(s,m.id):fail(409,'Finalize a manutenção antes de confirmar a transferência.')
+  c.status='acquired' if b.action=='acquire' else 'returned';m.status='transferred' if b.action=='acquire' else 'available'
+ c.closed_at=now();audit(s,u,'contract.'+c.status,id);s.commit();return contract_view(s,c)
+@app.get('/maintenance')
+def maintenance(u:Admin=Depends(actor),s:Session=Depends(db)):return [dump(x) for x in s.scalars(select(Maintenance).order_by(Maintenance.opened_at.desc()))]
+class MaintenanceIn(BaseModel):
+ moto_id:str;description:str=Field(min_length=3,max_length=1000);km:int=Field(ge=0);cost_cents:int=Field(default=0,ge=0,le=100000000)
+@app.post('/maintenance',status_code=201)
+def open_maintenance(b:MaintenanceIn,u:Admin=Depends(actor),s:Session=Depends(db)):
+ m=get(s,Moto,b.moto_id,True)
+ if m.status=='transferred' or open_os(s,m.id):fail(409,'Moto transferida ou com manutenção aberta.')
+ if b.km<m.km:fail(422,'Quilometragem inferior à registrada.')
+ o=Maintenance(**b.model_dump());m.km=b.km;s.add(o);s.flush();audit(s,u,'maintenance.opened',o.id);s.commit();return dump(o)
+class MaintenanceClose(BaseModel):
+ km:int=Field(ge=0);cost_cents:int=Field(ge=0,le=100000000)
+@app.post('/maintenance/{id}/close')
+def close_maintenance(id:str,b:MaintenanceClose,u:Admin=Depends(actor),s:Session=Depends(db)):
+ o=get(s,Maintenance,id,True);m=get(s,Moto,o.moto_id,True)
+ if o.status!='open' or b.km<m.km:fail(409,'Ordem já encerrada ou quilometragem inválida.')
+ o.status='closed';o.closed_at=now();o.km=b.km;o.cost_cents=b.cost_cents;m.km=b.km
+ if m.status=='maintenance':m.status='available'
+ audit(s,u,'maintenance.closed',id);s.commit();return dump(o)
+@app.get('/dashboard')
+def dashboard(u:Admin=Depends(actor),s:Session=Depends(db)):
+ statuses={}
+ for m in s.scalars(select(Moto)):
+  status=effective(s,m);statuses[status]=statuses.get(status,0)+1
+ ins=installment_views(s)
+ return {'fleet':statuses,'active_contracts':s.scalar(select(func.count(Contract.id)).where(Contract.status=='active')),
+ 'receipts_cents':s.scalar(select(func.coalesce(func.sum(Payment.amount_cents),0)).where(Payment.method!='Caução')),
+ 'overdue_cents':sum(i['remaining_cents'] for i in ins if i['status']=='overdue'),
+ 'overdue_count':sum(i['status']=='overdue' for i in ins),'pending_cents':sum(i['remaining_cents'] for i in ins),
+ 'deposit_balance_cents':sum(deposit_summary(s,c.id)['balance_cents'] for c in s.scalars(select(Contract))),
+ 'deposit_applied_cents':s.scalar(select(func.coalesce(func.sum(DepositMovement.amount_cents),0)).where(DepositMovement.kind=='apply')),
+ 'maintenance_cost_cents':s.scalar(select(func.coalesce(func.sum(Maintenance.cost_cents),0)).where(Maintenance.status=='closed'))}
