@@ -124,6 +124,25 @@ class Maintenance(Base):
  status:Mapped[str]=mapped_column(String(20),default='open')
  opened_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
  closed_at:Mapped[datetime|None]=mapped_column(DateTime(timezone=True),nullable=True)
+# Additional tables preserve earlier maintenance history and fleet records.
+class MaintenanceDetail(Base):
+ __tablename__='hc_maintenance_details'
+ maintenance_id:Mapped[str]=mapped_column(ForeignKey('hc_maintenance.id'),primary_key=True)
+ kind:Mapped[str]=mapped_column(String(30))
+ performed_on:Mapped[date]=mapped_column(Date)
+ workshop:Mapped[str]=mapped_column(String(160),default='')
+class MaintenancePlan(Base):
+ __tablename__='hc_maintenance_plans'
+ __table_args__=(UniqueConstraint('moto_id','kind'),)
+ id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
+ moto_id:Mapped[str]=mapped_column(ForeignKey('hc_motos.id'),index=True)
+ kind:Mapped[str]=mapped_column(String(30))
+ due_on:Mapped[date|None]=mapped_column(Date,nullable=True)
+ due_km:Mapped[int|None]=mapped_column(Integer,nullable=True)
+ interval_days:Mapped[int|None]=mapped_column(Integer,nullable=True)
+ interval_km:Mapped[int|None]=mapped_column(Integer,nullable=True)
+ active:Mapped[bool]=mapped_column(Boolean,default=True)
+ last_record_id:Mapped[str|None]=mapped_column(ForeignKey('hc_maintenance.id'),nullable=True)
 class Audit(Base):
  __tablename__='hc_audit'
  id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
@@ -513,14 +532,140 @@ def close(id:str,b:CloseIn,u:Admin=Depends(requires('contracts')),s:Session=Depe
  c.closed_at=now();audit(s,u,'contract.'+c.status,id);s.commit();return contract_view(s,c)
 @app.get('/maintenance')
 def maintenance(u:Admin=Depends(requires('maintenance')),s:Session=Depends(db)):return [dump(x) for x in s.scalars(select(Maintenance).order_by(Maintenance.opened_at.desc()))]
+SERVICE_LABELS={'oil':'Troca de óleo','oil_filter':'Filtro de óleo','air_filter':'Filtro de ar','review':'Revisão geral','tires':'Pneus','brakes':'Freios','transmission':'Relação / transmissão','spark_plug':'Vela de ignição','other':'Outros serviços'}
+ServiceKind=Literal['oil','oil_filter','air_filter','review','tires','brakes','transmission','spark_plug','other']
 class MaintenanceIn(BaseModel):
  moto_id:str;description:str=Field(min_length=3,max_length=1000);km:int=Field(ge=0);cost_cents:int=Field(default=0,ge=0,le=100000000)
 @app.post('/maintenance',status_code=201)
-def open_maintenance(b:MaintenanceIn,u:Admin=Depends(requires('maintenance')),s:Session=Depends(db)):
+def open_maintenance(b:MaintenanceIn,u:Admin=Depends(requires('maintenance'))):
+ fail(410,'A abertura de O.S. foi desativada. Registre o serviço realizado em Manutenção.')
+
+# Preventive reminders: any configured deadline may trigger an alert.
+def plan_state(plan,m):
+ if not plan.active:return 'inactive'
+ if m.status=='transferred':return 'transferred'
+ days=(plan.due_on-today()).days if plan.due_on else None
+ kms=plan.due_km-m.km if plan.due_km is not None else None
+ values=[x for x in (days,kms) if x is not None]
+ if any(x<0 for x in values):return 'overdue'
+ if any(x==0 for x in values):return 'due'
+ if (days is not None and days<=7) or (kms is not None and kms<=500):return 'soon'
+ return 'ok'
+def plan_view(s,p,m):
+ last=s.get(MaintenanceDetail,p.last_record_id) if p.last_record_id else None
+ rec=s.get(Maintenance,p.last_record_id) if p.last_record_id else None
+ return {**dump(p),'state':plan_state(p,m),'current_km':m.km,
+ 'last_service_on':last.performed_on if last else None,'last_service_km':rec.km if rec else None}
+def service_view(s,r):
+ d=s.get(MaintenanceDetail,r.id)
+ return {**dump(r),'kind':d.kind if d else 'other','performed_on':d.performed_on if d else ((r.closed_at or r.opened_at).date()),'workshop':d.workshop if d else '','legacy':d is None}
+def plan_rows(s):
+ return [(p,m) for p,m in s.execute(select(MaintenancePlan,Moto).join(Moto,Moto.id==MaintenancePlan.moto_id))]
+def maintenance_counts(s):
+ states=[plan_state(p,m) for p,m in plan_rows(s)]
+ return {'overdue':sum(x in ('overdue','due') for x in states),'soon':states.count('soon'),'ok':states.count('ok')}
+@app.get('/maintenance/overview')
+def maintenance_overview(u:Admin=Depends(requires('maintenance')),s:Session=Depends(db)):
+ records=[service_view(s,r) for r in s.scalars(select(Maintenance).where(Maintenance.status=='closed'))]
+ records.sort(key=lambda r:(r['performed_on'],str(r['opened_at'])),reverse=True)
+ plans=[plan_view(s,p,m) for p,m in plan_rows(s)]
+ plans.sort(key=lambda p:({'overdue':0,'due':0,'soon':1,'ok':2,'inactive':3,'transferred':4}.get(p['state'],5),str(p['due_on'] or '9999-12-31'),p['due_km'] or 0))
+ legacy=[dump(x) for x in s.scalars(select(Maintenance).where(Maintenance.status=='open').order_by(Maintenance.opened_at))]
+ return {'records':records,'plans':plans,'legacy_open':legacy,'counts':maintenance_counts(s),'total_cost_cents':sum(r['cost_cents'] for r in records)}
+class PlanInput(BaseModel):
+ due_on:date|None=None
+ due_km:int|None=Field(default=None,ge=0,le=10000000)
+ interval_days:int|None=Field(default=None,ge=1,le=3650)
+ interval_km:int|None=Field(default=None,ge=1,le=1000000)
+class PlanCreate(PlanInput):
+ moto_id:str
+ kind:ServiceKind
+class PlanEdit(PlanInput):
+ active:bool=True
+def validate_plan(due_on,due_km,interval_days,interval_km):
+ if due_on is None and due_km is None:fail(422,'Informe a próxima data ou quilometragem.')
+ if interval_days is not None and due_on is None:fail(422,'Informe a próxima data para o intervalo em dias.')
+ if interval_km is not None and due_km is None:fail(422,'Informe o próximo KM para o intervalo em quilometragem.')
+def plan_for(s,moto_id,kind):
+ return s.scalar(select(MaintenancePlan).where(MaintenancePlan.moto_id==moto_id,MaintenancePlan.kind==kind).with_for_update())
+@app.post('/maintenance/plans',status_code=201)
+def create_plan(b:PlanCreate,u:Admin=Depends(requires('maintenance')),s:Session=Depends(db)):
  m=get(s,Moto,b.moto_id,True)
- if m.status=='transferred' or open_os(s,m.id):fail(409,'Moto transferida ou com manutenção aberta.')
- if b.km<m.km:fail(422,'Quilometragem inferior à registrada.')
- o=Maintenance(**b.model_dump());m.km=b.km;s.add(o);s.flush();audit(s,u,'maintenance.opened',o.id);s.commit();return dump(o)
+ if m.status=='transferred':fail(409,'Moto transferida não pode receber nova programação.')
+ validate_plan(b.due_on,b.due_km,b.interval_days,b.interval_km)
+ if plan_for(s,m.id,b.kind):fail(409,'Já existe um controle desse serviço para esta moto. Edite-o na agenda.')
+ p=MaintenancePlan(**b.model_dump(),active=True);s.add(p);s.flush();audit(s,u,'maintenance.plan_created',p.id);s.commit();return plan_view(s,p,m)
+@app.patch('/maintenance/plans/{id}')
+def edit_plan(id:str,b:PlanEdit,u:Admin=Depends(requires('maintenance')),s:Session=Depends(db)):
+ p=get(s,MaintenancePlan,id);m=get(s,Moto,p.moto_id,True);p=get(s,MaintenancePlan,id,True)
+ if m.status=='transferred' and b.active:fail(409,'Moto transferida não pode receber programação ativa.')
+ if b.active:validate_plan(b.due_on,b.due_km,b.interval_days,b.interval_km)
+ for k,v in b.model_dump().items():setattr(p,k,v)
+ audit(s,u,'maintenance.plan_updated',id);s.commit();return plan_view(s,p,m)
+class ServiceInput(BaseModel):
+ moto_id:str
+ kind:ServiceKind
+ performed_on:date
+ km:int=Field(ge=0,le=10000000)
+ description:str=Field(default='',max_length=1000)
+ workshop:str=Field(default='',max_length=160)
+ cost_cents:int=Field(default=0,ge=0,le=100000000)
+ schedule_action:Literal['ignore','schedule','finish']='ignore'
+ next_due_on:date|None=None
+ next_due_km:int|None=Field(default=None,ge=0,le=10000000)
+ interval_days:int|None=Field(default=None,ge=1,le=3650)
+ interval_km:int|None=Field(default=None,ge=1,le=1000000)
+@app.post('/maintenance/records',status_code=201)
+def record_service(b:ServiceInput,u:Admin=Depends(requires('maintenance')),s:Session=Depends(db)):
+ m=get(s,Moto,b.moto_id,True)
+ if b.performed_on>today():fail(422,'A data do serviço não pode estar no futuro.')
+ if m.status=='transferred' and (b.km>m.km or b.schedule_action!='ignore'):fail(409,'Moto transferida: registre apenas o histórico sem alterar sua quilometragem ou agenda.')
+ p=plan_for(s,m.id,b.kind) if b.schedule_action!='ignore' else None
+ if p and p.last_record_id:
+  last=s.get(MaintenanceDetail,p.last_record_id);last_rec=s.get(Maintenance,p.last_record_id)
+  if (last and b.performed_on<last.performed_on) or (last_rec and b.km<last_rec.km):fail(409,'Serviço anterior ao último registro do plano. Registre somente como histórico.')
+ due_on=b.next_due_on;due_km=b.next_due_km
+ if b.schedule_action=='schedule':
+  try:
+   if due_on is None and b.interval_days is not None:due_on=b.performed_on+timedelta(days=b.interval_days)
+  except OverflowError:fail(422,'Data do próximo serviço inválida.')
+  if due_km is None and b.interval_km is not None:due_km=b.km+b.interval_km
+  validate_plan(due_on,due_km,b.interval_days,b.interval_km)
+  if due_on is not None and due_on<=b.performed_on:fail(422,'O próximo serviço deve ser posterior à data realizada.')
+  if due_km is not None and (due_km<=b.km or due_km>10000000):fail(422,'O próximo KM deve ser superior à quilometragem do serviço.')
+ if b.schedule_action=='finish' and p is None:fail(409,'Não existe programação anterior para concluir.')
+ r=Maintenance(moto_id=m.id,description=b.description.strip() or SERVICE_LABELS[b.kind],km=b.km,cost_cents=b.cost_cents,status='closed',closed_at=now());s.add(r);s.flush()
+ s.add(MaintenanceDetail(maintenance_id=r.id,kind=b.kind,performed_on=b.performed_on,workshop=b.workshop.strip()))
+ if m.status!='transferred':m.km=max(m.km,b.km)
+ if b.schedule_action=='schedule':
+  if p is None:p=MaintenancePlan(moto_id=m.id,kind=b.kind);s.add(p)
+  p.active=True;p.due_on=due_on;p.due_km=due_km;p.interval_days=b.interval_days;p.interval_km=b.interval_km;p.last_record_id=r.id
+ elif b.schedule_action=='finish':p.active=False;p.last_record_id=r.id
+ audit(s,u,'maintenance.recorded',r.id);s.commit();return service_view(s,r)
+class ServiceCorrection(BaseModel):
+ performed_on:date
+ km:int=Field(ge=0,le=10000000)
+ description:str=Field(default='',max_length=1000)
+ workshop:str=Field(default='',max_length=160)
+ cost_cents:int=Field(ge=0,le=100000000)
+@app.patch('/maintenance/records/{id}')
+def correct_service(id:str,b:ServiceCorrection,u:Admin=Depends(requires('maintenance')),s:Session=Depends(db)):
+ r=get(s,Maintenance,id);m=get(s,Moto,r.moto_id,True);r=get(s,Maintenance,id,True)
+ d=s.get(MaintenanceDetail,id)
+ if r.status!='closed' or d is None:fail(409,'Registro anterior preservado sem alteração.')
+ if b.performed_on>today() or (m.status=='transferred' and b.km>m.km):fail(422,'Data ou quilometragem inválida.')
+ r.km=b.km;r.description=b.description.strip() or SERVICE_LABELS[d.kind];r.cost_cents=b.cost_cents
+ d.performed_on=b.performed_on;d.workshop=b.workshop.strip()
+ if m.status!='transferred':m.km=max(m.km,b.km)
+ audit(s,u,'maintenance.record_corrected',id);s.commit();return service_view(s,r)
+class OdometerInput(BaseModel):
+ km:int=Field(ge=0,le=10000000)
+@app.patch('/maintenance/motos/{id}/odometer')
+def record_odometer(id:str,b:OdometerInput,u:Admin=Depends(requires('maintenance')),s:Session=Depends(db)):
+ m=get(s,Moto,id,True)
+ if m.status=='transferred':fail(409,'Moto transferida: quilometragem preservada.')
+ if b.km<m.km:fail(422,'A quilometragem atual não pode diminuir.')
+ m.km=b.km;audit(s,u,'moto.odometer_updated',id);s.commit();return {'id':m.id,'km':m.km}
 class MaintenanceClose(BaseModel):
  km:int=Field(ge=0);cost_cents:int=Field(ge=0,le=100000000)
 @app.post('/maintenance/{id}/close')
@@ -547,4 +692,4 @@ def dashboard(u:Admin=Depends(requires('dashboard')),s:Session=Depends(db)):
   status=effective(s,m);statuses[status]=statuses.get(status,0)+1
  return {'fleet':statuses,'active_contracts':s.scalar(select(func.count(Contract.id)).where(Contract.status=='active')),
  **finance_totals(s),
- 'maintenance_cost_cents':s.scalar(select(func.coalesce(func.sum(Maintenance.cost_cents),0)).where(Maintenance.status=='closed'))}
+ 'maintenance_cost_cents':s.scalar(select(func.coalesce(func.sum(Maintenance.cost_cents),0)).where(Maintenance.status=='closed')),'preventive':maintenance_counts(s)}
