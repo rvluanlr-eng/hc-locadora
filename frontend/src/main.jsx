@@ -1,6 +1,6 @@
 import React,{useEffect,useState} from 'react';
 import {createRoot} from 'react-dom/client';
-import {LayoutDashboard, Bike, Users, FileText, Calculator, Wrench, Wallet, RefreshCw, LogOut, Menu, Plus, Eye, Pencil, X, ShieldCheck, CheckCircle2} from 'lucide-react';
+import {LayoutDashboard, Bike, Users, FileText, Calculator, Wrench, Wallet, RefreshCw, LogOut, Menu, Plus, Eye, EyeOff, Mail, LockKeyhole, ArrowRight, Pencil, X, ShieldCheck, CheckCircle2} from 'lucide-react';
 import './style.css';
 const API=(import.meta.env.VITE_API_URL||'http://127.0.0.1:8000').replace(/\/$/,'');
 const today=()=>{const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Sao_Paulo',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());const p=Object.fromEntries(parts.map(i=>[i.type,i.value]));return p.year+'-'+p.month+'-'+p.day;};
@@ -15,6 +15,40 @@ function Status({value}){return <span className={'status '+value}>{labels[value]
 function Empty({children='Nenhum registro encontrado.'}){return <div className="empty">{children}</div>}
 function Field({label,children}){return <label>{label}{children}</label>}
 function DialogTitle({title,onClose}){return <div className="section-title"><h2>{title}</h2><button type="button" className="icon secondary" aria-label="Fechar" onClick={onClose}><X size={16}/></button></div>}
+function LoginScreen({login,setLogin,onSubmit,busy,error,loading=false,onRetry,onLogout}){
+ const [showPassword,setShowPassword]=useState(false);
+ return <main className="hc-login">
+  <section className="hc-login-main">
+   <header className="hc-login-brand" aria-label="HC Locadora">
+    <span className="hc-login-monogram" aria-hidden="true">HC</span>
+    <span className="hc-login-brand-text"><strong>LOCADORA</strong><small>Gestão de locações</small></span>
+   </header>
+   <div className="hc-login-content">
+    {loading?<div className="hc-login-form" role="status">
+      <h1>Preparando seu acesso</h1>
+      <p className="hc-login-intro">{error||'Aguarde enquanto carregamos o sistema.'}</p>
+      <button className="hc-login-submit" type="button" onClick={onRetry}>Tentar novamente <RefreshCw size={17}/></button>
+      <button className="hc-login-back" type="button" onClick={onLogout}>Voltar ao login</button>
+    </div>:<form className="hc-login-form" onSubmit={onSubmit}>
+      <h1>Acesse sua conta</h1>
+      <p className="hc-login-intro">Informe suas credenciais para entrar no sistema.</p>
+      <label className="hc-login-label" htmlFor="hc-email">E-mail</label>
+      <div className="hc-login-input"><Mail size={19} aria-hidden="true"/><input id="hc-email" type="email" placeholder="Digite seu e-mail" autoComplete="username" required value={login.email} onChange={e=>setLogin({...login,email:e.target.value})}/></div>
+      <label className="hc-login-label" htmlFor="hc-password">Senha</label>
+      <div className="hc-login-input"><LockKeyhole size={19} aria-hidden="true"/><input id="hc-password" type={showPassword?'text':'password'} placeholder="Digite sua senha" autoComplete="current-password" required value={login.password} onChange={e=>setLogin({...login,password:e.target.value})}/><button type="button" className="hc-login-password" aria-label={showPassword?'Ocultar senha':'Mostrar senha'} aria-pressed={showPassword} onClick={()=>setShowPassword(v=>!v)}>{showPassword?<EyeOff size={19}/>:<Eye size={19}/>}</button></div>
+      {error&&<p className="hc-login-error" role="alert">{error}</p>}
+      <button className="hc-login-submit" type="submit" disabled={busy}>{busy?'Entrando…':'Entrar no sistema'}{busy?<RefreshCw className="hc-login-spin" size={19}/>:<ArrowRight size={20}/>}</button>
+    </form>}
+   </div>
+   <footer className="hc-login-footer"><ShieldCheck size={16} aria-hidden="true"/> Acesso restrito à equipe HC Locadora</footer>
+  </section>
+  <div className="hc-login-visual" aria-hidden="true">
+   <div className="hc-login-photo"></div>
+   <div className="hc-login-frame"><i></i><i></i><i></i><i></i></div>
+   <div className="hc-login-visual-title"><span></span><strong>Frota, contratos<br/>e financeiro.</strong></div>
+  </div>
+ </main>;
+}
 function App(){
  const [token,setToken]=useState(sessionStorage.getItem('hc_token')||''),[page,setPage]=useState('Dashboard'),[profile,setProfile]=useState(null),[menu,setMenu]=useState(false);
  const [login,setLogin]=useState({email:'',password:''}),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
@@ -54,8 +88,8 @@ function App(){
  const financeBody=f=>({period:f.period,count:Number(f.count),installment_cents:cents(f.amount),first_due:f.first_due,deposit_cents:cents(f.deposit),deposit_mode:f.deposit_mode});
  const newContractFrom=f=>{setSelected('');setContractForm({...f,customer_id:'',guarantor_id:'',moto_id:'',note:''});navTo('Contratos')};
  const submitSim=async e=>{e.preventDefault();setError('');try{const result=await req('/simulate',{method:'POST',body:financeBody(sim)});setSimResult({result,form:{...sim}})}catch(e){setError(e.message)}};
- if(!token)return <main className="login"><form className="login-card" onSubmit={signIn}><Brand/><h1>Acesso ao sistema</h1><Field label="E-mail"><input type="email" required value={login.email} onChange={e=>setLogin({...login,email:e.target.value})}/></Field><Field label="Senha"><input type="password" required value={login.password} onChange={e=>setLogin({...login,password:e.target.value})}/></Field>{error&&<p className="error">{error}</p>}<button className="primary" disabled={busy}>{busy?'Entrando…':'Entrar'}</button></form></main>;
- if(!profile)return <main className="login"><div className="login-card"><Brand/><p>{error||'Carregando acesso…'}</p><button className="secondary" onClick={()=>refresh().catch(e=>setError(e.message))}>Tentar novamente</button><button className="secondary" onClick={logout}>Sair</button></div></main>;
+ if(!token)return <LoginScreen login={login} setLogin={setLogin} onSubmit={signIn} busy={busy} error={error}/>;
+ if(!profile)return <LoginScreen loading error={error} onRetry={()=>refresh().catch(e=>setError(e.message))} onLogout={logout}/>;
  return <div className="app">
   <aside className={'sidebar'+(menu?' show':'')}><Brand/><nav>{nav.map(([p,I])=><button key={p} className={p===page?'active':''} onClick={()=>navTo(p)}><I size={19}/>{p}</button>)}</nav><div className="sidebar-bottom"><button onClick={logout}><LogOut size={18}/>Sair</button><small>HC Locadora · Gestão</small></div></aside>
   <main className="main"><header className="topbar"><button className="mobile icon" onClick={()=>setMenu(!menu)} aria-label="Menu"><Menu/></button><span>HC Locadora / <b>{page}</b></span><span className="account">Administrador</span></header>
