@@ -35,6 +35,13 @@ class Admin(Base):
  id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
  email:Mapped[str]=mapped_column(String(254),unique=True)
  password_hash:Mapped[str]=mapped_column(String(250))
+# Separate table: existing administrator rows remain unchanged.
+class AdminAccess(Base):
+ __tablename__='hc_admin_access'
+ admin_id:Mapped[str]=mapped_column(ForeignKey('hc_admin.id'),primary_key=True)
+ name:Mapped[str]=mapped_column(String(160),default='')
+ active:Mapped[bool]=mapped_column(Boolean,default=True)
+ session_version:Mapped[int]=mapped_column(Integer,default=0)
 class Moto(Base):
  __tablename__='hc_motos'
  id:Mapped[str]=mapped_column(String(36),primary_key=True,default=uid)
@@ -145,12 +152,22 @@ app.add_middleware(CORSMiddleware,allow_origins=ORIGINS,allow_methods=['GET','PO
 async def conflict(request:Request,exc:IntegrityError):return JSONResponse(status_code=409,content={'detail':'Registro duplicado ou conflito de cadastro.'})
 def db():
  with SessionLocal() as s:yield s
+def admin_access(s,u):
+ return s.get(AdminAccess,u.id,populate_existing=True)
+def admin_active(s,u):
+ a=admin_access(s,u)
+ return a is None or a.active
+def admin_view(s,u,current_id):
+ a=admin_access(s,u)
+ return {'id':u.id,'name':a.name if a else '', 'email':u.email,'role':'admin','active':a.active if a else True,'is_current':u.id==current_id}
 def actor(authorization:str|None=Header(None),s:Session=Depends(db)):
  if not authorization or not authorization.startswith('Bearer '):fail(401,'Sessão ausente.')
  try:
   data=jwt.decode(authorization[7:],SECRET,algorithms=['HS256'],audience='hc-locadora',options={'require':['exp','sub','aud']})
   u=s.get(Admin,data['sub'])
   if not u:fail(401,'Sessão inválida.')
+  access=admin_access(s,u)
+  if (access and not access.active) or data.get('ver',0)!=(access.session_version if access else 0):fail(401,'Sessão inválida ou encerrada. Entre novamente.')
   return u
  except jwt.PyJWTError:fail(401,'Sessão expirada ou inválida.')
 class Login(BaseModel):
@@ -170,12 +187,77 @@ def login(b:Login,request:Request,s:Session=Depends(db)):
   while q and t-q[0]>600:q.popleft()
   if len(q)>=10:fail(429,'Muitas tentativas. Aguarde antes de tentar novamente.')
   q.append(t)
- u=s.scalar(select(Admin).where(Admin.email==b.email.strip().lower()))
+ u=s.scalar(select(Admin).where(Admin.email==b.email.strip().lower()).with_for_update())
  if not u or not pw_verify(b.password,u.password_hash):fail(401,'E-mail ou senha incorretos.')
+ access=admin_access(s,u)
+ if access and not access.active:fail(401,'E-mail ou senha incorretos.')
  with _attempt_lock:_attempts.pop(key,None)
- return {'access_token':jwt.encode({'sub':u.id,'aud':'hc-locadora','exp':now()+timedelta(hours=8)},SECRET,algorithm='HS256')}
+ return {'access_token':jwt.encode({'sub':u.id,'aud':'hc-locadora','ver':access.session_version if access else 0,'exp':now()+timedelta(hours=8)},SECRET,algorithm='HS256')}
 @app.get('/auth/me')
-def me(u:Admin=Depends(actor)):return {'email':u.email,'role':'admin'}
+def me(u:Admin=Depends(actor),s:Session=Depends(db)):
+ return admin_view(s,u,u.id)
+
+# User management is available to authenticated administrators only.
+# Mutating operations require the current administrator's own password.
+class NewAdmin(BaseModel):
+ name:str=Field(min_length=2,max_length=160)
+ email:str=Field(min_length=3,max_length=254)
+ password:str=Field(min_length=12,max_length=300)
+ current_password:str=Field(min_length=1,max_length=300)
+class AdminPassword(BaseModel):
+ password:str=Field(min_length=12,max_length=300)
+ current_password:str=Field(min_length=1,max_length=300)
+class AdminStatus(BaseModel):
+ active:bool
+ current_password:str=Field(min_length=1,max_length=300)
+def admin_change_authorized(s,u,password):
+ # Serialize account management changes, including mutual blocking attempts.
+ rows=s.scalars(select(Admin).order_by(Admin.id).with_for_update().execution_options(populate_existing=True)).all()
+ accounts={a.id:a for a in rows}
+ current=accounts.get(u.id)
+ if not current or not admin_active(s,current):fail(401,'Sua sessão foi encerrada.')
+ if not pw_verify(password,current.password_hash):fail(403,'Sua senha atual está incorreta.')
+ return accounts
+def ensure_admin_access(s,u):
+ a=admin_access(s,u)
+ if a is None:
+  a=AdminAccess(admin_id=u.id,name='',active=True,session_version=0);s.add(a)
+ return a
+@app.get('/admin/users')
+def list_admins(u:Admin=Depends(actor),s:Session=Depends(db)):
+ return [admin_view(s,a,u.id) for a in s.scalars(select(Admin).order_by(Admin.email)).all()]
+@app.post('/admin/users',status_code=201)
+def create_admin(b:NewAdmin,u:Admin=Depends(actor),s:Session=Depends(db)):
+ admin_change_authorized(s,u,b.current_password)
+ name=b.name.strip();email=b.email.strip().lower()
+ if len(name)<2:fail(422,'Informe o nome do administrador.')
+ if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email):fail(422,'Informe um e-mail válido.')
+ if s.scalar(select(Admin.id).where(Admin.email==email)):fail(409,'Já existe um usuário com este e-mail.')
+ a=Admin(email=email,password_hash=pw_hash(b.password));s.add(a);s.flush()
+ s.add(AdminAccess(admin_id=a.id,name=name,active=True,session_version=0))
+ audit(s,u,'admin.created',a.id);s.commit()
+ return admin_view(s,a,u.id)
+@app.post('/admin/users/{id}/password')
+def reset_admin_password(id:str,b:AdminPassword,u:Admin=Depends(actor),s:Session=Depends(db)):
+ accounts=admin_change_authorized(s,u,b.current_password)
+ a=accounts.get(id)
+ if not a:fail(404,'Usuário não encontrado.')
+ access=ensure_admin_access(s,a)
+ a.password_hash=pw_hash(b.password);access.session_version+=1
+ audit(s,u,'admin.password_reset',id);s.commit()
+ return {'status':'ok','current_session_revoked':id==u.id}
+@app.patch('/admin/users/{id}/status')
+def set_admin_status(id:str,b:AdminStatus,u:Admin=Depends(actor),s:Session=Depends(db)):
+ accounts=admin_change_authorized(s,u,b.current_password)
+ a=accounts.get(id)
+ if not a:fail(404,'Usuário não encontrado.')
+ if id==u.id and not b.active:fail(409,'Não é possível bloquear seu próprio acesso.')
+ access=ensure_admin_access(s,a)
+ if access.active!=b.active:
+  access.active=b.active;access.session_version+=1
+  audit(s,u,'admin.enabled' if b.active else 'admin.disabled',id)
+ s.commit()
+ return admin_view(s,a,u.id)
 def get(s,cls,id,lock=False):
  q=select(cls).where(cls.id==id)
  if lock:q=q.with_for_update()
