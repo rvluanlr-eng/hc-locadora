@@ -45,7 +45,6 @@ function LoginScreen({login,setLogin,onSubmit,busy,error,loading=false,onRetry,o
   <div className="hc-login-visual" aria-hidden="true">
    <div className="hc-login-photo"></div>
    <div className="hc-login-frame"><i></i><i></i><i></i><i></i></div>
-   <div className="hc-login-visual-title"><span></span><strong>Frota, contratos<br/>e financeiro.</strong></div>
   </div>
  </main>;
 }
